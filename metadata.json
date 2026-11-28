@@ -1,0 +1,6 @@
+{
+  "name": "OrbitalGuard SDA",
+  "description": "Space Debris Tracking, Collision Risk & Mitigation Management System featuring 3D Three.js orbital visualization, real-time Foster 2D collision probability, OOPS-Java physics engine, and MySQL relational explorer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,572 @@
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  Download,
+  FileText,
+  Printer,
+  Settings,
+  Shield,
+} from 'lucide-react';
+import { formatScientificPc } from '../lib/orbitalMath';
+import type {
+  AuditLogEntry,
+  AuthUser,
+  ConjunctionEvent,
+  MitigationManeuver,
+  OperatorRole,
+  OrbitalObject,
+  ReportRecord,
+  ScreeningRun,
+  SystemConfig,
+} from '../types/orbital';
+
+interface ReportsAdminViewProps {
+  initialTab: 'REPORTS' | 'ADMIN';
+  user: AuthUser;
+  authToken: string;
+  objects: OrbitalObject[];
+  conjunctions: ConjunctionEvent[];
+  screeningRuns: ScreeningRun[];
+  mitigations: MitigationManeuver[];
+  reports: ReportRecord[];
+  auditLogs: AuditLogEntry[];
+  systemConfig: SystemConfig;
+  users: AuthUser[];
+  onReportsUpdated: (reports: ReportRecord[]) => void;
+  onConfigUpdated: (cfg: SystemConfig) => void;
+  onUsersUpdated: (users: AuthUser[]) => void;
+}
+
+export function ReportsAdminView({
+  initialTab,
+  user,
+  authToken,
+  objects,
+  conjunctions,
+  screeningRuns,
+  mitigations,
+  reports,
+  auditLogs,
+  systemConfig,
+  users,
+  onReportsUpdated,
+  onConfigUpdated,
+  onUsersUpdated,
+}: ReportsAdminViewProps) {
+  const isAdmin = user.role === 'System Administrator';
+  const [subTab, setSubTab] = useState<'REPORTS' | 'ADMIN'>(isAdmin ? initialTab : 'REPORTS');
+  const [reportType, setReportType] = useState<ReportRecord['reportType']>('SCREENING_SUMMARY');
+  const [healthData, setHealthData] = useState<Record<string, unknown> | null>(null);
+  const [cfgDraft, setCfgDraft] = useState<SystemConfig>(systemConfig);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSubTab(isAdmin ? initialTab : 'REPORTS');
+  }, [initialTab, isAdmin]);
+
+  useEffect(() => {
+    setCfgDraft(systemConfig);
+  }, [systemConfig]);
+
+  useEffect(() => {
+    if (subTab === 'ADMIN' && isAdmin) {
+      fetch('/api/health')
+        .then((r) => r.json())
+        .then((d) => setHealthData(d))
+        .catch(() => {});
+    }
+  }, [subTab, isAdmin]);
+
+  const logReportExport = async (format: ReportRecord['format'], count: number) => {
+    try {
+      const res = await fetch('/api/reports/log', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ reportType, format, recordCount: count }),
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.reports)) {
+        onReportsUpdated(data.reports);
+      }
+    } catch {
+      // Ignore logging error
+    }
+  };
+
+  const downloadFile = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCsv = async () => {
+    let csv = '';
+    let count = 0;
+    if (reportType === 'SCREENING_SUMMARY') {
+      csv = [
+        'CDM_CODE,PRIMARY_NAME,SECONDARY_NAME,TCA_UTC,MISS_DISTANCE_M,REL_VELOCITY_KMS,SCREENING_SCORE,FOSTER_PC,RISK_LEVEL,PROVENANCE',
+        ...conjunctions.map(
+          (c) =>
+            `${c.cdmCode},"${c.primaryName}","${c.secondaryName}",${c.tcaUtc},${c.missDistanceM},${c.relativeVelocityKmS},${c.screeningScore},${formatScientificPc(c.collisionProbability)},${c.riskLevel},${c.provenance}`,
+        ),
+      ].join('\n');
+      count = conjunctions.length;
+    } else if (reportType === 'OBJECT_DOSSIER') {
+      csv = [
+        'NORAD_ID,INTL_DESIG,NAME,CATEGORY,REGIME,ALTITUDE_KM,INCLINATION_DEG,ECCENTRICITY,EPOCH_UTC,PROVIDER,PROVENANCE',
+        ...objects.map(
+          (o) =>
+            `${o.noradId},${o.intlDesignator},"${o.name}",${o.category},${o.regime},${o.altitudeKm},${o.inclinationDeg},${o.eccentricity},${o.epochUtc},"${o.provider}",${o.provenance}`,
+        ),
+      ].join('\n');
+      count = objects.length;
+    } else {
+      csv = [
+        'CDM_CODE,TARGET_NAME,DIRECTION,DELTA_V_MPS,LEAD_TIME_H,PREV_MISS_M,PROJ_MISS_M,DELTA_ALT_KM,FUEL_KG,PROVENANCE',
+        ...mitigations.map(
+          (m) =>
+            `${m.cdmCode},"${m.targetName}",${m.direction},${m.deltaVMps},${m.leadTimeHours},${m.previousMissDistanceM},${m.projectedMissDistanceM},${m.deltaAltitudeKm},${m.fuelConsumedKg},${m.provenance}`,
+        ),
+      ].join('\n');
+      count = mitigations.length;
+    }
+
+    downloadFile(`neuraspace_${reportType.toLowerCase()}.csv`, csv, 'text/csv;charset=utf-8;');
+    await logReportExport('CSV', count);
+    setNotice(`Downloaded CSV report (${count} rows) with provenance column.`);
+  };
+
+  const handleExportMarkdown = async () => {
+    const md = [
+      `# NEURASPACE — ${reportType.replace('_', ' ')}`,
+      `Generated UTC: ${new Date().toISOString()}`,
+      `Generated By: ${user.fullName} (${user.role})`,
+      `Latest Screening Run: ${screeningRuns[0]?.runCode ?? 'N/A'}`,
+      '',
+      '## Methodology & Provenance',
+      '- Orbit Propagation: Keplerian + J2 secular perturbations & GMST geodetic conversion',
+      '- Risk Screening: Time-windowed separation minima + Heuristic Score + optional Foster 2D Pc',
+      '- Avoidance Maneuvers: Strictly marked SIMULATED until mission-validated',
+      '',
+      '## Top Conjunction Candidates',
+      ...conjunctions.slice(0, 10).map(
+        (c) =>
+          `- **${c.cdmCode}** (${c.provenance}): ${c.primaryName} vs ${c.secondaryName} | TCA ${c.tcaUtc} | Miss ${c.missDistanceM} m | Vrel ${c.relativeVelocityKmS} km/s | Tier ${c.riskLevel}`,
+      ),
+    ].join('\n');
+    downloadFile(`neuraspace_${reportType.toLowerCase()}.md`, md, 'text/markdown;charset=utf-8;');
+    await logReportExport('MARKDOWN', conjunctions.length);
+    setNotice('Downloaded Markdown operational dossier.');
+  };
+
+  const handlePrintPdf = async () => {
+    await logReportExport('PDF', conjunctions.length);
+    window.print();
+  };
+
+  const handleSaveConfig = async () => {
+    setNotice(null);
+    try {
+      const res = await fetch('/api/admin/config', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(cfgDraft),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice(data.error || 'Permission denied or invalid configuration.');
+        return;
+      }
+      onConfigUpdated(data.systemConfig);
+      setNotice('System thresholds & scheduler configuration updated.');
+    } catch {
+      setNotice('Failed to save configuration.');
+    }
+  };
+
+  const handleRoleChange = async (uid: number, role: OperatorRole) => {
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/admin/users/${uid}/role`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ role }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice(data.error || 'Role update failed.');
+        return;
+      }
+      onUsersUpdated(data.users);
+      setNotice('Updated operator role in RBAC directory.');
+    } catch {
+      setNotice('Error updating role.');
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-[1440px] space-y-5 p-5 lg:p-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-4">
+        <div>
+          <div className="font-mono text-[11px] uppercase tracking-wider text-cyan-400">
+            {isAdmin ? 'Exportable Dossiers & RBAC Governance' : 'Exportable Mission Dossiers'}
+          </div>
+          <h2 className="mt-1 font-display text-xl font-semibold text-white">
+            {isAdmin ? 'Reports & System Administration' : 'Reports & Operational Exports'}
+          </h2>
+          <p className="mt-1 text-xs text-slate-400">
+            {isAdmin
+              ? 'Export CSV, Markdown, or PDF dossiers and manage thresholds and operator permissions.'
+              : 'Export CSV, Markdown, or PDF dossiers with full catalog provenance.'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0B101B] p-1">
+          <button
+            type="button"
+            onClick={() => setSubTab('REPORTS')}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+              subTab === 'REPORTS' || !isAdmin
+                ? 'bg-cyan-500 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            Reports &amp; Exports
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setSubTab('ADMIN')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-medium ${
+                subTab === 'ADMIN' ? 'bg-cyan-500 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              System Administration
+            </button>
+          )}
+        </div>
+      </div>
+
+      {notice && (
+        <div className="rounded-lg border border-cyan-500/40 bg-cyan-950/30 px-4 py-2.5 text-xs text-cyan-200">
+          {notice}
+        </div>
+      )}
+
+      {subTab === 'REPORTS' || !isAdmin ? (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <section className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0B101B] p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <FileText className="h-4 w-4 text-cyan-400" />
+              <h3 className="font-display text-sm font-semibold text-white">
+                Generate Provenance-Verified Report
+              </h3>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs text-slate-400">Report Template</label>
+              <select
+                value={reportType}
+                onChange={(e) => setReportType(e.target.value as ReportRecord['reportType'])}
+                className="w-full rounded-lg border border-slate-700 bg-[#060911] px-3 py-2 text-xs text-white"
+              >
+                <option value="SCREENING_SUMMARY">Screening Run &amp; Close-Approach Summary</option>
+                <option value="OBJECT_DOSSIER">Orbital Catalog &amp; Provenance Dossier</option>
+                <option value="MANEUVER_BRIEF">Simulated Maneuver Evaluation Brief</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportMarkdown}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <FileText className="h-3.5 w-3.5 text-cyan-400" />
+                <span>Markdown</span>
+              </button>
+              <button
+                type="button"
+                onClick={handlePrintPdf}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <Printer className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Print PDF</span>
+              </button>
+            </div>
+
+            <div className="border-t border-slate-800 pt-3">
+              <div className="mb-2 font-mono text-[10px] uppercase text-slate-500">
+                Export Audit Trail ({reports.length})
+              </div>
+              <div className="max-h-48 space-y-1.5 overflow-y-auto">
+                {reports.length === 0 ? (
+                  <p className="text-xs text-slate-500">No exports logged in this session yet.</p>
+                ) : (
+                  reports.map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex items-center justify-between rounded border border-slate-800 bg-[#070A12] px-2.5 py-1.5 font-mono text-[11px]"
+                    >
+                      <span className="text-cyan-300">{r.reportCode} · {r.format}</span>
+                      <span className="text-slate-400">{r.recordCount} rows · {r.generatedBy}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="lg:col-span-7 rounded-xl border border-slate-800 bg-[#0B101B] p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="font-display text-sm font-semibold text-white">
+                Live Mission Brief Preview ({reportType.replace('_', ' ')})
+              </h3>
+              <span className="font-mono text-[11px] text-slate-400">
+                PROVENANCE VERIFIED
+              </span>
+            </div>
+            <div className="space-y-2 text-xs text-slate-300">
+              <p className="text-slate-400">
+                Keplerian + J2 orbital propagation · Time-windowed screening · Foster 2D Pc
+              </p>
+              <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#070A12]">
+                <table className="w-full text-left font-mono text-[11px] tabular-nums">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="px-3 py-2">CDM</th>
+                      <th className="px-3 py-2">Objects</th>
+                      <th className="px-3 py-2">Miss (m)</th>
+                      <th className="px-3 py-2">Vrel (km/s)</th>
+                      <th className="px-3 py-2">Provenance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {conjunctions.slice(0, 6).map((c) => (
+                      <tr key={c.id}>
+                        <td className="px-3 py-2 text-cyan-300">{c.cdmCode}</td>
+                        <td className="px-3 py-2 text-white">{c.primaryName} / {c.secondaryName}</td>
+                        <td className="px-3 py-2">{c.missDistanceM.toFixed(1)}</td>
+                        <td className="px-3 py-2">{c.relativeVelocityKmS.toFixed(2)}</td>
+                        <td className="px-3 py-2 text-amber-300">{c.provenance}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {/* Health Probe + Config */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <section className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0B101B] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Activity className="h-4 w-4 text-emerald-400" />
+                  <h3 className="font-display text-sm font-semibold text-white">
+                    Live Service Health Diagnostics
+                  </h3>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setNotice(null);
+                      try {
+                        const res = await fetch('/api/admin/seed-mysql', {
+                          method: 'POST',
+                          headers: { Authorization: `Bearer ${authToken}` },
+                        });
+                        const data = await res.json();
+                        if (!res.ok) {
+                          setNotice(data.error || 'Unable to seed MySQL 8.0.');
+                          return;
+                        }
+                        setNotice(`Seeded ${data.seededObjects} DEMO objects and ${data.seededConjunctions} conjunctions into MySQL 8.0.`);
+                      } catch {
+                        setNotice('Failed to seed MySQL 8.0.');
+                      }
+                    }}
+                    className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 font-mono text-[11px] text-cyan-300 hover:bg-cyan-500/20"
+                  >
+                    Seed MySQL DEMO
+                  </button>
+                </div>
+              </div>
+              <pre className="max-h-64 overflow-auto rounded-lg border border-slate-800 bg-[#060911] p-3 font-mono text-[11px] text-cyan-100">
+                {healthData ? JSON.stringify(healthData, null, 2) : 'Probing /api/health...'}
+              </pre>
+            </section>
+
+            <section className="lg:col-span-7 rounded-xl border border-slate-800 bg-[#0B101B] p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Settings className="h-4 w-4 text-cyan-400" />
+                  <h3 className="font-display text-sm font-semibold text-white">
+                    Screening Thresholds &amp; Scheduler Configuration
+                  </h3>
+                </div>
+                <span className="font-mono text-[11px] text-slate-400">
+                  Role: {user.role}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+                <div>
+                  <label className="mb-1 block text-slate-400">Critical (m)</label>
+                  <input
+                    type="number"
+                    value={cfgDraft.criticalDistanceM}
+                    onChange={(e) => setCfgDraft({ ...cfgDraft, criticalDistanceM: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-[#060911] px-2.5 py-1.5 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">High (m)</label>
+                  <input
+                    type="number"
+                    value={cfgDraft.highDistanceM}
+                    onChange={(e) => setCfgDraft({ ...cfgDraft, highDistanceM: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-[#060911] px-2.5 py-1.5 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">Default Window (h)</label>
+                  <input
+                    type="number"
+                    value={cfgDraft.defaultWindowHours}
+                    onChange={(e) => setCfgDraft({ ...cfgDraft, defaultWindowHours: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-[#060911] px-2.5 py-1.5 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">Sync Interval (min)</label>
+                  <input
+                    type="number"
+                    value={cfgDraft.syncIntervalMinutes}
+                    onChange={(e) => setCfgDraft({ ...cfgDraft, syncIntervalMinutes: Number(e.target.value) })}
+                    className="w-full rounded border border-slate-700 bg-[#060911] px-2.5 py-1.5 font-mono text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={cfgDraft.schedulerEnabled}
+                    onChange={(e) => setCfgDraft({ ...cfgDraft, schedulerEnabled: e.target.checked })}
+                    className="accent-cyan-500"
+                  />
+                  <span>Enable Background CelesTrak Auto-Sync Scheduler</span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={handleSaveConfig}
+                  className="rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                >
+                  Save System Configuration
+                </button>
+              </div>
+            </section>
+          </div>
+
+          {/* RBAC User Management + Audit Log */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <section className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0B101B] p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <Shield className="h-4 w-4 text-indigo-400" />
+                <h3 className="font-display text-sm font-semibold text-white">
+                  RBAC Operator Directory
+                </h3>
+              </div>
+              {users.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Role management requires a System Administrator session.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {users.map((u) => (
+                    <div
+                      key={u.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#070A12] p-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="font-medium text-white">{u.fullName}</div>
+                        <div className="font-mono text-[10px] text-slate-500">{u.email}</div>
+                      </div>
+                      <select
+                        value={u.role}
+                        onChange={(e) => handleRoleChange(u.id, e.target.value as OperatorRole)}
+                        className="rounded border border-slate-700 bg-[#060911] px-2 py-1 text-[11px] text-cyan-300"
+                      >
+                        <option value="Flight Dynamics Engineer">Flight Dynamics Engineer</option>
+                        <option value="Conjunction Analyst">Conjunction Analyst</option>
+                        <option value="Mission Commander">Mission Commander</option>
+                        <option value="System Administrator">System Administrator</option>
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="lg:col-span-7 rounded-xl border border-slate-800 bg-[#0B101B] p-5">
+              <h3 className="mb-3 font-display text-sm font-semibold text-white">
+                System Audit Logs ({auditLogs.length})
+              </h3>
+              <div className="max-h-64 overflow-y-auto">
+                <table className="w-full border-collapse text-left font-mono text-[11px]">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-1.5 pr-3">UTC</th>
+                      <th className="py-1.5 px-2">Actor</th>
+                      <th className="py-1.5 px-2">Action</th>
+                      <th className="py-1.5 pl-2">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {auditLogs.slice(0, 20).map((l) => (
+                      <tr key={l.id}>
+                        <td className="py-1.5 pr-3 text-slate-500 tabular-nums whitespace-nowrap">
+                          {l.timestampUtc.slice(11, 19)}Z
+                        </td>
+                        <td className="px-2 py-1.5 text-slate-300 whitespace-nowrap">{l.actor}</td>
+                        <td className="px-2 py-1.5 text-cyan-300 whitespace-nowrap">{l.action}</td>
+                        <td className="py-1.5 pl-2 text-slate-400">{l.details}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
